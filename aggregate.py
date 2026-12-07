@@ -4,6 +4,7 @@ import sys
 import base64
 import subprocess
 import json
+import re
 import time
 from pathlib import Path
 from datetime import datetime
@@ -61,6 +62,105 @@ EXPECTED_NODE_FILES = {
 }
 
 # ================================================================
+# 安全阀 / 链接规范化
+# ================================================================
+
+# 本地试跑必须能绕开线上订阅：默认上传，--no-upload / AGG_NO_UPLOAD=1 关闭
+DRY_RUN = False
+
+
+def parse_flags(argv):
+    global DRY_RUN
+    for arg in argv[1:]:
+        if arg in ("--no-upload", "--dry-run", "-n"):
+            DRY_RUN = True
+        elif arg in ("-h", "--help"):
+            print("用法: python aggregate.py [--no-upload|--dry-run]")
+            print("  --no-upload   只生成本地 output/，不写 Gist（试跑用）")
+            raise SystemExit(0)
+    if os.environ.get("AGG_NO_UPLOAD", "").strip().lower() in ("1", "true", "yes"):
+        DRY_RUN = True
+
+
+UUID_HEX32 = re.compile(r"^[0-9a-fA-F]{32}$")
+UUID_HEX36 = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def canon_uuid(value):
+    """把 32 位裸 hex 补成带连字符的标准 UUID。
+
+    Devpn（de.py）服务端下发的 uuid 就是 32 位无连字符，sing-box / mihomo 的
+    严格 uuid.Parse 会直接拒绝，表现为「订阅里有 70 个节点，客户端只认 0 个」。
+    这里统一成标准形式，无损，客户端全兼容。
+    """
+    v = (value or "").strip()
+    if UUID_HEX32.match(v):
+        v = "{}-{}-{}-{}-{}".format(v[0:8], v[8:12], v[12:16], v[16:20], v[20:32])
+    return v.lower() if UUID_HEX36.match(v) else value
+
+
+def vmess_cfg(link):
+    try:
+        body = link[8:].strip()
+        raw = base64.b64decode(body + "=" * (-len(body) % 4))
+        cfg = json.loads(raw.decode("utf-8", "replace"))
+        return cfg if isinstance(cfg, dict) else None
+    except Exception:
+        return None
+
+
+def normalize_link(link):
+    """返回规范化后的链接；判定为死节点时返回 None。"""
+    try:
+        if link.startswith("vmess://"):
+            cfg = vmess_cfg(link)
+            if cfg is None:
+                return link
+            uid = canon_uuid(str(cfg.get("id") or ""))
+            if uid.replace("-", "") == "0" * 32:
+                return None  # 全零 uuid：base64 里藏着，filter_dead_pairs 看不到
+            cfg["id"] = uid
+            cfg.setdefault("v", "2")
+            if str(cfg.get("aid") or "") in ("", "None", "null"):
+                cfg["aid"] = "0"
+            out = json.dumps(cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            return "vmess://" + base64.b64encode(out).decode("ascii")
+
+        if link.startswith(("vless://", "tuic://")):
+            scheme, rest = link.split("://", 1)
+            if "@" not in rest:
+                return link
+            userinfo, tail = rest.split("@", 1)
+            if scheme == "tuic":
+                uid, sep, password = userinfo.partition(":")
+                fixed = canon_uuid(uid) + (sep + password if sep else "")
+            else:
+                fixed = canon_uuid(userinfo)
+            return link if fixed == userinfo else f"{scheme}://{fixed}@{tail}"
+    except Exception:
+        return link
+    return link
+
+
+def link_key(link):
+    """去重键：vmess 走字段级比较（base64 里 ps 不同、padding/键序不同都算同一个节点）。"""
+    if link.startswith("vmess://"):
+        cfg = vmess_cfg(link)
+        if cfg:
+            return "vmess|" + "|".join(
+                str(cfg.get(k, "")).lower()
+                for k in ("add", "port", "id", "net", "path", "host", "tls", "sni")
+            )
+    base = link.split("#", 1)[0] if "#" in link else link
+    if "?" in base:
+        proto_and_rest, query = base.split("?", 1)
+        params = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        params.sort(key=lambda x: x[0])
+        return f"{proto_and_rest}?{urllib.parse.urlencode(params)}"
+    return base.strip()
+
+
+# ================================================================
 # GitHub Gist 上传（私有 Gist，无需仓库/Pages 设置）
 # ================================================================
 
@@ -108,6 +208,9 @@ def _find_gist_id(token: str) -> str | None:
 
 
 def upload_to_gist(content: str) -> str | None:
+    if DRY_RUN:
+        print("[GIST] --no-upload 已启用，跳过上传（本次只写本地 output/）")
+        return None
     if requests is None:
         print("[GIST] requests 未安装，跳过 Gist 上传")
         return None
@@ -216,21 +319,39 @@ def run_script(name, extra_env=None, args=None):
 # ================================================================
 
 
-def collect_outputs():
-    candidates = []
-    for root, dirs, files in os.walk(str(SCRIPTS_DIR)):
-        for f in files:
-            fp = Path(root) / f
-            if f in EXCLUDE_FILES:
-                continue
-            if f.endswith((".txt", ".json", ".log")):
-                candidates.append(fp)
-    for f in OUTPUT_DIR.iterdir():
-        if f.is_file() and f.name not in EXCLUDE_FILES:
-            candidates.append(f)
-    unique = sorted(set(candidates))
-    print(f"[*] 收集到 {len(unique)} 个输出文件:")
-    for u in unique:
+def collect_outputs(run_start, active_scripts):
+    """只收「本次真正跑成功的脚本」声明的输出文件。
+
+    旧实现把 scripts/ 下所有 .txt/.json/.log 都吞进去，本地/CI 缓存里残留的
+    lanmao.txt、nodes.txt 这类已下线来源的旧产物会被当成本次结果合并进订阅，
+    而且没有任何提示。现在按 EXPECTED_NODE_FILES 白名单收，另加一条
+    「本次运行期间新写出的文件」兜底，方便新加脚本还没登记白名单时也能收上来。
+    """
+    allowed = set()
+    for name in active_scripts:
+        allowed.update(EXPECTED_NODE_FILES.get(name, []))
+
+    candidates, skipped = [], []
+    for f in sorted(os.listdir(str(SCRIPTS_DIR))):
+        fp = SCRIPTS_DIR / f
+        if not fp.is_file() or f in EXCLUDE_FILES:
+            continue
+        if not f.endswith((".txt", ".json", ".log")):
+            continue
+        try:
+            fresh = fp.stat().st_mtime >= run_start - 5
+        except Exception:
+            fresh = False
+        if f in allowed or fresh:
+            candidates.append(fp)
+        else:
+            skipped.append(f)
+
+    if skipped:
+        print(f"[*] 忽略过期/未调度来源的输出: {', '.join(skipped)}")
+
+    print(f"[*] 收集到 {len(candidates)} 个输出文件:")
+    for u in candidates:
         try:
             size = u.stat().st_size
         except Exception:
@@ -240,7 +361,7 @@ def collect_outputs():
         except ValueError:
             shown = u
         print(f"    - {shown} ({size} bytes)")
-    return unique
+    return candidates
 
 
 def is_node_line(line: str) -> bool:
@@ -269,26 +390,19 @@ def merge_all(file_list):
     merged = []
 
     for fpath in file_list:
-        for link in extract_links(fpath):
+        for raw_link in extract_links(fpath):
+            link = normalize_link(raw_link)
+            if not link:
+                continue
             try:
-                base = link.split("#", 1)[0] if "#" in link else link
-                if "?" in base:
-                    proto_and_rest, query = base.split("?", 1)
-                    params = urllib.parse.parse_qsl(query, keep_blank_values=True)
-                    params.sort(key=lambda x: x[0])
-                    key = f"{proto_and_rest}?{urllib.parse.urlencode(params)}"
-                else:
-                    key = base
-                key = key.strip()
-                if not key:
-                    continue
-                if key not in seen:
-                    seen.add(key)
-                    merged.append((link, fpath.name))
+                key = link_key(link)
             except Exception:
-                if link and link not in seen:
-                    seen.add(link)
-                    merged.append((link, fpath.name))
+                key = link
+            key = key.strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append((link, fpath.name))
 
     return merged
 
@@ -304,6 +418,10 @@ def count_by_type(links):
             t = "TROJAN"
         elif l.startswith("ss://"):
             t = "SS"
+        elif l.startswith("ssr://"):
+            t = "SSR"
+        elif l.startswith("tuic://"):
+            t = "TUIC"
         elif l.startswith(("hysteria2://", "hy2://")):
             t = "HY2"
         else:
@@ -350,22 +468,24 @@ def filter_dead_pairs(pairs):
 
 
 def main():
+    parse_flags(sys.argv)
+    run_start = time.time()
     print("=" * 60)
-    print("VPN 节点聚合器")
+    print("VPN 节点聚合器" + ("（试跑模式：不写 Gist）" if DRY_RUN else ""))
     print(f"开始时间: {datetime.now().isoformat()}")
     print(f"工作目录: {BASE_DIR}")
     print("=" * 60)
 
-    # 依次运行提取脚本
-
-    # 依次运行提取脚本
+    # 依次运行提取脚本（只收集跑成功的脚本的输出）
     results = {}
-    results["xunhu.py"] = run_script("xunhu.py")
-    results["Surfer.py"] = run_script("Surfer.py")
-    results["__.py"] = run_script("__.py")
-    # fengniao.py 不加（用户自己单独用）
+    active = []
+    for name in ("xunhu.py", "Surfer.py", "__.py", "sulian.py"):
+        ok = run_script(name)
+        results[name] = ok
+        if ok:
+            active.append(name)
+    # fengniao.py 不加（用户自己单独用；2026-12 起上游 /server/info 恒返回 code=-1 system busy）
     # results["fengniao.py"] = run_script("fengniao.py")
-    results["sulian.py"] = run_script("sulian.py")
     # zytvpn.py 已删除（注册接口返回 error，无法修复）
     # butterflyds.py 已删除（需要交互式输入，无法自动化）
     # de.py / lanmao.py moved to the panel, not aggregated here
@@ -380,7 +500,7 @@ def main():
     # kite.py 已删除（2026-10-07，kite-daily 连挂后用户弃用）
 
     # 收集输出文件
-    files = collect_outputs()
+    files = collect_outputs(run_start, active)
     if not files:
         print("[!] 没有收集到任何输出文件")
         sys.exit(1)
@@ -440,6 +560,7 @@ def main():
         "source_files": [str(p.relative_to(BASE_DIR)) for p in files],
         "results": {k: ("skip" if v is None else ("ok" if v else "fail")) for k, v in results.items()},
         "gist_raw_url": gist_raw_url,
+        "dry_run": DRY_RUN,
     }
     report_path = OUTPUT_DIR / "report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

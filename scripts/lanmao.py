@@ -109,7 +109,7 @@ def fetch_subscribe(jwt, md5_tok):
     if not links:
         print("[!] 订阅里没有节点"); return False
     with open(NODES_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(links))
+        f.write("\n".join(links) + "\n")
     with open(SUB64_FILE, "w") as f:
         f.write(base64.b64encode("\n".join(links).encode("utf-8")).decode())
     print("[OK] %d 个节点 -> %s" % (len(links), NODES_FILE))

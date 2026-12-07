@@ -454,13 +454,22 @@ def activate_node(node):
 # ================================================================
 # vmess
 # ================================================================
+def canon_uuid(value):
+    """服务端下发的是 32 位裸 hex uuid，补连字符，否则 sing-box/mihomo 拒绝。"""
+    import re as _re
+    v = str(value or "").strip()
+    if _re.fullmatch(r"[0-9a-fA-F]{32}", v):
+        v = f"{v[0:8]}-{v[8:12]}-{v[12:16]}-{v[16:20]}-{v[20:32]}"
+    return v.lower()
+
+
 def vmess_link(node, name):
     domain = node.get("domainName")
     cfg = {
         "v": "2", "ps": name,
         "add": domain,
         "port": str(node.get("appPort") or "443"),
-        "id": node["uuid"], "aid": "0", "scy": "auto",
+        "id": canon_uuid(node.get("uuid") or ""), "aid": "0", "scy": "auto",
         "net": "ws",
         "type": "none",
         "host": domain,

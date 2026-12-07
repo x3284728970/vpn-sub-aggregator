@@ -154,13 +154,13 @@ def main():
     api_base = get_api_server_url()
     if not api_base:
         print("[!] 获取API服务器地址失败")
-        return
+        return 1
     
     print("[*] 正在登录获取Token...")
     token = login(api_base)
     if not token:
         print("[!] 登录失败")
-        return
+        return 1
     
     print(f"[+] 登录成功")
     print(f"    Token: {token[:30]}...")
@@ -170,12 +170,12 @@ def main():
     
     if not node_data:
         print("[!] 获取节点列表失败")
-        return
+        return 1
     
     nodes = extract_node_links(node_data)
     if not nodes:
         print("[!] 未获取到任何节点")
-        return
+        return 1
     
     node_types = Counter()
     for node in nodes:
@@ -193,7 +193,8 @@ def main():
     
     print(f"\n[+] 节点链接已保存到: {output_file}")
     print("=" * 60)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

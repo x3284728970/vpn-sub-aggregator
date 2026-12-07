@@ -193,7 +193,7 @@ def main():
     login = traveler_login(device_id)
     if not login.get("data"):
         print("登录失败")
-        return
+        return 1
 
     # 打印用户信息
     user_data = login["data"]
@@ -208,7 +208,7 @@ def main():
     nodes = extract_nodes(node_list(login["data"]["token"], login["data"]["auth_data"], device_id))
     if not nodes:
         print("未获取到节点")
-        return
+        return 1
 
     # 统计各区域节点数量
     region_stats = count_nodes_by_region(nodes)
@@ -230,7 +230,8 @@ def main():
             f.write(link + '\n')
 
     print(f"\n节点链接已保存到: surfer.txt (共 {len(renamed)} 个节点)")
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

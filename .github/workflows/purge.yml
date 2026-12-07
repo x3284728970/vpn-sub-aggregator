@@ -14,7 +14,7 @@ on:
       targets:
         description: "要作废的文件名，逗号分隔"
         required: false
-        default: "sub_b64.txt"
+        default: "jvhe.txt"
         type: string
 
 jobs:

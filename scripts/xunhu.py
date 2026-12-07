@@ -147,9 +147,13 @@ class XunHuExtractor:
 
     def register(self) -> bool:
         print("[1/2] 注册新设备 ...")
+        # 2026-12 实测：android 注册接口返回 410
+        # {"code":"android_legacy_registration_disabled"}，旧版 App 注册已停用。
+        # 手上没有新版 App 的 app_version/app_signing_cert_hash，因此 iOS 优先；
+        # android 只留作 iOS 挂掉时的兜底（届时需补新版签名与版本号）。
         attempts = [
-            ("android", android_register_body(), ANDROID_UA),
             ("ios", ios_register_body(), IOS_UA),
+            ("android", android_register_body(), ANDROID_UA),
         ]
         for label, body, ua in attempts:
             self.ua = ua

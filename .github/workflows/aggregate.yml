@@ -12,7 +12,7 @@ on:
 jobs:
   aggregate:
     runs-on: ubuntu-latest
-    timeout-minutes: 480
+    timeout-minutes: 350  # GitHub 托管 runner 硬上限 360 分钟，写 480 只会被平台掐掉
 
     steps:
       - name: Checkout
